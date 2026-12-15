@@ -1,0 +1,18 @@
+# Build & runtime outputs
+dist/
+daemon.log
+daemon.pid
+theme_config.json
+codex_theme_config.json
+silent-start.vbs
+launch-codex.vbs
+.install-targets.json
+.agy_slot_state.json
+.codex_media_cache/
+
+# OS / Python / Node junk
+__pycache__/
+*.pyc
+node_modules/
+.DS_Store
+Thumbs.db
