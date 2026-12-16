@@ -7,6 +7,7 @@
  * persists user theme preferences in theme_config.json, and hot-reloads on rebuild.
  */
 
+const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const os = require('os');
@@ -25,6 +26,7 @@ const CODEX_CONFIG_FILE = process.env.AGY_CODEX_CONFIG_PATH || path.join(ROOT_DI
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 const PAYLOAD_PATH = path.join(DIST_DIR, 'theme_payload.js');
 const LOG_FILE = path.join(ROOT_DIR, 'daemon.log');
+const RUNTIME_STATE_FILE = path.join(ROOT_DIR, '.agy_runtime_state.json');
 const DEFAULT_CONFIG = {};
 
 const MIME_TYPES = {
@@ -53,13 +55,78 @@ const MIME_TYPES = {
     '.ttf': 'font/ttf',
 };
 
+const API_TOKEN = crypto.randomBytes(24).toString('hex');
+const SAFE_SLOT_RE = /^AGY_BG(?:_[AB])?$/;
+
 let mediaServer = null;
 let mediaPort = 0;
+let cachedWeWorkshopDir = null;
+let cachedWeWorkshopDirCheckedAt = 0;
+let cachedPythonExe = null;
+const sceneInFlight = new Map();
+let prewarmedScene = null;
+let sceneGeneration = 0;
+let prewarmLaunched = false;
+let dx11Used = false;
+let sessionPaused = false;
+let scanInFlight = false;
+let scanTimer = null;
+let cachedPayloadSig = null;
+let cachedPayloadCode = null;
+
+function isPathInsideDir(baseDir, candidatePath) {
+    const rel = path.relative(path.resolve(baseDir), path.resolve(candidatePath));
+    return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function parseRangeHeader(rangeHeader, total) {
+    if (!Number.isFinite(total) || total <= 0) return { invalid: true };
+    const match = String(rangeHeader || '').match(/bytes=(\d*)-(\d*)/);
+    if (!match || (!match[1] && !match[2])) return { invalid: true };
+    let start;
+    let end;
+    if (!match[1] && match[2]) {
+        const suffix = parseInt(match[2], 10);
+        if (!Number.isFinite(suffix) || suffix <= 0) return { invalid: true };
+        start = Math.max(0, total - suffix);
+        end = total - 1;
+    } else {
+        start = parseInt(match[1], 10);
+        end = match[2] ? Math.min(parseInt(match[2], 10), total - 1) : total - 1;
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || start > end) {
+        return { invalid: true };
+    }
+    return { invalid: false, start, end };
+}
+
+function resolvePythonExe() {
+    if (cachedPythonExe) return cachedPythonExe;
+    const candidates = process.platform === 'win32'
+        ? ['python', 'python3']
+        : ['python3', 'python'];
+    for (const cmd of candidates) {
+        try {
+            execFileSync(cmd, ['--version'], { timeout: 1500, windowsHide: true, stdio: 'ignore' });
+            cachedPythonExe = cmd;
+            return cachedPythonExe;
+        } catch (_) {}
+    }
+    cachedPythonExe = process.platform === 'win32' ? 'python' : 'python3';
+    return cachedPythonExe;
+}
 
 function resolveWeWorkshopDir() {
     if (process.env.AGY_WE_WORKSHOP_DIR && fs.existsSync(process.env.AGY_WE_WORKSHOP_DIR)) {
         return process.env.AGY_WE_WORKSHOP_DIR;
     }
+    if (cachedWeWorkshopDir && fs.existsSync(cachedWeWorkshopDir)) {
+        return cachedWeWorkshopDir;
+    }
+    if (!cachedWeWorkshopDir && cachedWeWorkshopDirCheckedAt && Date.now() - cachedWeWorkshopDirCheckedAt < 15000) {
+        return null;
+    }
+    cachedWeWorkshopDirCheckedAt = Date.now();
 
     const candidates = [];
     if (process.platform === 'win32') {
@@ -101,8 +168,12 @@ function resolveWeWorkshopDir() {
         const norm = path.normalize(c);
         if (seen.has(norm)) continue;
         seen.add(norm);
-        if (fs.existsSync(norm)) return norm;
+        if (fs.existsSync(norm)) {
+            cachedWeWorkshopDir = norm;
+            return norm;
+        }
     }
+    cachedWeWorkshopDir = null;
     return null;
 }
 
@@ -190,7 +261,8 @@ function inspectScenePkg(pkgPath) {
                 const mProj = sjStr.match(/"orthogonalprojection"\s*:\s*\{[^}]*"height"\s*:\s*(\d+)[^}]*"width"\s*:\s*(\d+)/)
                     || sjStr.match(/"orthogonalprojection"\s*:\s*\{[^}]*"width"\s*:\s*(\d+)[^}]*"height"\s*:\s*(\d+)/);
                 if (mProj) {
-                    const isHeightFirst = sjStr.indexOf('"height"') < sjStr.indexOf('"width"');
+                    const matchedBlock = mProj[0];
+                    const isHeightFirst = matchedBlock.indexOf('"height"') < matchedBlock.indexOf('"width"');
                     const h = Number(isHeightFirst ? mProj[1] : mProj[2]);
                     const w = Number(isHeightFirst ? mProj[2] : mProj[1]);
                     if (w >= 640 && h >= 480) sceneDims = { width: w, height: h };
@@ -276,10 +348,10 @@ function parseSceneManifestFromPkg(pkgPath, fallbackTitle = '') {
 
         const entries = [];
         for (let i = 0; i < entryCount; i++) {
-            if (pos + 4 > hdrRead) break;
+            if (pos + 4 > hdrRead) return manifest;
             const nameLen = hdrBuf.readUInt32LE(pos);
             pos += 4;
-            if (nameLen > 512 || pos + nameLen + 8 > hdrRead) break;
+            if (nameLen > 512 || pos + nameLen + 8 > hdrRead) return manifest;
             const name = hdrBuf.toString('utf8', pos, pos + nameLen);
             pos += nameLen;
             const ofs = hdrBuf.readUInt32LE(pos);
@@ -527,7 +599,7 @@ function scanWallpaperEngineItems(forceRefresh = false) {
                 const relFile = String(data.file || '').replace(/\\/g, '/');
                 if (!relFile) continue;
                 const fullFile = path.resolve(itemDir, relFile);
-                if (!fullFile.startsWith(itemDir) || !fs.existsSync(fullFile)) continue;
+                if (!isPathInsideDir(itemDir, fullFile) || !fs.existsSync(fullFile)) continue;
                 try {
                     mtimeMs = Math.max(mtimeMs, fs.statSync(fullFile).mtimeMs);
                 } catch (_) {}
@@ -609,12 +681,135 @@ function scanWallpaperEngineItems(forceRefresh = false) {
     return weCache;
 }
 
-function startMediaServer() {
+function runActivateWeScene(wsDir, id, props, volStr, slot) {
+    if (id !== 'close') dx11Used = true;
+    const scriptPy = path.join(ROOT_DIR, 'scripts', 'activate_we_scene.py');
+    const pyExe = resolvePythonExe();
+    const args = id === 'close'
+        ? [scriptPy, wsDir, 'close', slot]
+        : [scriptPy, wsDir, id, props || '', volStr, slot || 'AGY_BG'];
+    return new Promise((resolve) => {
+        execFile(pyExe, args, { timeout: 25000, windowsHide: true }, (err, stdout, stderr) => {
+            if (err) {
+                resolve({ ok: false, error: stderr || err.message, outText: '' });
+                return;
+            }
+            const outText = String(stdout || '').trim();
+            let parsed = null;
+            try {
+                parsed = outText ? JSON.parse(outText) : null;
+            } catch (_) {}
+            resolve({ ok: true, outText, parsed });
+        });
+    });
+}
+
+function getAntigravityExeMtime() {
+    if (process.platform !== 'win32') return 0;
+    try {
+        const localApp = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+        const exePath = path.join(localApp, 'Programs', 'antigravity', 'Antigravity.exe');
+        if (fs.existsSync(exePath)) {
+            return Math.round(fs.statSync(exePath).mtimeMs);
+        }
+    } catch (_) {}
+    return 0;
+}
+
+function readRuntimeState() {
+    try {
+        if (fs.existsSync(RUNTIME_STATE_FILE)) {
+            const parsed = JSON.parse(fs.readFileSync(RUNTIME_STATE_FILE, 'utf8'));
+            if (parsed && typeof parsed === 'object') return parsed;
+        }
+    } catch (_) {}
+    return {};
+}
+
+function saveRuntimeState(patch) {
+    try {
+        const merged = { ...readRuntimeState(), ...patch };
+        fs.writeFileSync(RUNTIME_STATE_FILE, JSON.stringify(merged, null, 2), 'utf8');
+        return merged;
+    } catch (_) {
+        return null;
+    }
+}
+
+function isDx11BlockedForCurrentBuild() {
+    const st = readRuntimeState();
+    if (!st.dx11BlockedUa) return false;
+    const curMtime = getAntigravityExeMtime();
+    if (curMtime > 0 && st.dx11BlockedExeMtime && st.dx11BlockedExeMtime !== curMtime) {
+        return false;
+    }
+    return true;
+}
+
+function prewarmConfiguredScene() {
+    if (process.platform !== 'win32') return;
+    if (!getInstallTargets().has('antigravity')) return;
+    if (isDx11BlockedForCurrentBuild()) {
+        log('Skipping DX11 pre-warm (cached WebGL fast-path for current Antigravity build).');
+        return;
+    }
+    try {
+        const cfg = readConfig(false);
+        const live = cfg && cfg.wpEnabled !== false && cfg.liveWp && cfg.liveWp.id && cfg.liveWp.relFile ? cfg.liveWp : null;
+        if (!live) return;
+        const isDx11Scene = live.category === 'scene' || live.type === 'image';
+        if (!isDx11Scene) return;
+        const id = String(live.id).trim();
+        if (!/^[a-zA-Z0-9_-]+$/.test(id)) return;
+        const wsDir = resolveWeWorkshopDir();
+        if (!wsDir) return;
+
+        const wpCfg = live.settings && typeof live.settings === 'object' ? live.settings : {};
+        const effVol = wpCfg.volume !== undefined ? Number(wpCfg.volume) : 0;
+        const volStr = String(Math.max(0, Math.min(100, Math.round(Number.isFinite(effVol) ? effVol : 0))));
+        const dxPropsObj = { ...(wpCfg.customValues || {}) };
+        if (wpCfg.audioRecording !== undefined) dxPropsObj.__audioprocessing = Boolean(wpCfg.audioRecording);
+        if (wpCfg.schemeColor) dxPropsObj.__schemecolor = String(wpCfg.schemeColor);
+        const props = Object.keys(dxPropsObj).length ? JSON.stringify(dxPropsObj) : '';
+        const slot = 'AGY_BG_A';
+        const key = `${id}|${props}|${volStr}|${slot}`;
+        if (sceneInFlight.has(key)) return;
+
+        const gen = sceneGeneration;
+        prewarmLaunched = true;
+        log(`Pre-warming Wallpaper Engine scene ${id} (slot=${slot}).`);
+        const promise = runActivateWeScene(wsDir, id, props, volStr, slot)
+            .then((result) => {
+                if (result.ok && result.parsed && result.parsed.ok && gen === sceneGeneration) {
+                    prewarmedScene = { key, outText: result.outText, parsed: result.parsed, ts: Date.now() };
+                    log(`Pre-warmed scene ${id} (slot=${slot}, hwnd=${result.parsed.hwnd || 0}).`);
+                }
+                return result;
+            })
+            .finally(() => {
+                if (sceneInFlight.get(key) === promise) {
+                    sceneInFlight.delete(key);
+                }
+            });
+        sceneInFlight.set(key, promise);
+    } catch (_) {}
+}
+
+function isTrustedOrigin(origin) {
+    if (!origin) return false;
+    return /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin) || origin.startsWith('app://');
+}
+
+function startMediaServer(onListening) {
     if (mediaServer) return;
     mediaServer = http.createServer((req, res) => {
-        res.setHeader('Access-Control-Allow-Origin', '*');
+        const origin = String(req.headers.origin || '');
+        if (isTrustedOrigin(origin)) {
+            res.setHeader('Access-Control-Allow-Origin', origin);
+            res.setHeader('Vary', 'Origin');
+        }
         res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Range');
+        res.setHeader('Access-Control-Allow-Headers', 'Range, X-AGY-Token');
         res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
 
         if (req.method === 'OPTIONS') {
@@ -625,6 +820,15 @@ function startMediaServer() {
 
         const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
         const pathname = parsedUrl.pathname;
+
+        if (pathname.startsWith('/api/')) {
+            const reqToken = String(parsedUrl.searchParams.get('token') || req.headers['x-agy-token'] || '');
+            if (reqToken !== API_TOKEN) {
+                res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify({ ok: false, error: 'Forbidden' }));
+                return;
+            }
+        }
 
         if (pathname === '/api/we/list') {
             const force = parsedUrl.searchParams.get('refresh') === '1';
@@ -638,28 +842,100 @@ function startMediaServer() {
             const id = String(parsedUrl.searchParams.get('id') || '').trim();
             const props = String(parsedUrl.searchParams.get('props') || '').trim();
             const vol = parsedUrl.searchParams.get('volume');
-            const slot = String(parsedUrl.searchParams.get('slot') || '').trim();
+            const slotRaw = String(parsedUrl.searchParams.get('slot') || '').trim();
+            const slot = slotRaw || 'AGY_BG';
             const wsDir = resolveWeWorkshopDir();
-            if (!wsDir || !/^[a-zA-Z0-9_-]+$/.test(id)) {
+            const validSlot = id === 'close' ? (slotRaw === '' || SAFE_SLOT_RE.test(slotRaw)) : SAFE_SLOT_RE.test(slot);
+            if (!wsDir || !/^[a-zA-Z0-9_-]+$/.test(id) || !validSlot) {
                 res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-                res.end(JSON.stringify({ ok: false, error: 'Invalid workshop dir or scene id' }));
+                res.end(JSON.stringify({ ok: false, error: 'Invalid workshop dir, scene id, or slot' }));
                 return;
             }
-            const scriptPy = path.join(ROOT_DIR, 'scripts', 'activate_we_scene.py');
-            const pyCandidates = ['C:\\Python314\\python.exe', 'python', 'python3'];
-            const pyExe = pyCandidates.find((p) => p === 'python' || p === 'python3' || fs.existsSync(p)) || 'python';
-            const args = id === 'close'
-                ? [scriptPy, wsDir, 'close', slot]
-                : [scriptPy, wsDir, id, props || '', vol !== null && vol !== '' ? String(Math.max(0, Math.min(100, Math.round(Number(vol) || 0)))) : '', slot || 'AGY_BG'];
-            execFile(pyExe, args, { timeout: 25000, windowsHide: true }, (err, stdout, stderr) => {
-                if (err) {
+            const volStr = vol !== null && vol !== ''
+                ? String(Math.max(0, Math.min(100, Math.round(Number(vol) || 0))))
+                : '';
+
+            const sendSceneResult = (result, suffix = '') => {
+                if (!result.ok) {
                     res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-                    res.end(JSON.stringify({ ok: false, error: stderr || err.message }));
+                    res.end(JSON.stringify({ ok: false, error: result.error }));
                     return;
                 }
+                const outText = result.outText || '';
+                if (id !== 'close' && /"ok"\s*:\s*true/.test(outText)) {
+                    log(`Scene ready ${id} (slot=${slot}${suffix})`);
+                }
                 res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
-                res.end(String(stdout || '').trim() || JSON.stringify({ ok: false, error: 'Empty output' }));
+                res.end(outText || JSON.stringify({ ok: false, error: 'Empty output' }));
+            };
+
+            if (id === 'close') {
+                sceneGeneration++;
+                prewarmedScene = null;
+                runActivateWeScene(wsDir, 'close', '', '', slotRaw).then((result) => sendSceneResult(result));
+                return;
+            }
+
+            const key = `${id}|${props}|${volStr}|${slot}`;
+            if (prewarmedScene && prewarmedScene.key === key && Date.now() - prewarmedScene.ts < 30000) {
+                const hit = prewarmedScene;
+                prewarmedScene = null;
+                sendSceneResult({ ok: true, outText: hit.outText, parsed: hit.parsed }, ', prewarmed');
+                return;
+            }
+
+            if (sceneInFlight.has(key)) {
+                sceneInFlight.get(key).then((result) => {
+                    if (prewarmedScene && prewarmedScene.key === key) {
+                        prewarmedScene = null;
+                    }
+                    sendSceneResult(result, ', joined-prewarm');
+                });
+                return;
+            }
+
+            sceneGeneration++;
+            prewarmedScene = null;
+            const promise = runActivateWeScene(wsDir, id, props, volStr, slot).finally(() => {
+                if (sceneInFlight.get(key) === promise) {
+                    sceneInFlight.delete(key);
+                }
             });
+            sceneInFlight.set(key, promise);
+            promise.then((result) => sendSceneResult(result));
+            return;
+        }
+
+        if (pathname === '/api/we/visual-ready') {
+            log('Visual ready (wallpaper revealed)');
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+            res.end('{"ok":true}');
+            return;
+        }
+
+        if (pathname === '/api/we/dx11-status') {
+            const blocked = parsedUrl.searchParams.get('blocked') === '1';
+            const ua = String(parsedUrl.searchParams.get('ua') || '').trim();
+            const errName = String(parsedUrl.searchParams.get('err') || '').trim();
+            if (blocked && ua) {
+                const curMtime = getAntigravityExeMtime();
+                const prev = readRuntimeState();
+                if (prev.dx11BlockedUa !== ua || prev.dx11BlockedExeMtime !== curMtime) {
+                    saveRuntimeState({ dx11BlockedUa: ua, dx11BlockedExeMtime: curMtime });
+                    log(`DX11 capture blocked (${errName || 'unknown'}); cached WebGL fast-path for current Antigravity build.`);
+                }
+                if (prewarmLaunched) {
+                    prewarmLaunched = false;
+                    sceneGeneration++;
+                    prewarmedScene = null;
+                    const wsDir = resolveWeWorkshopDir();
+                    if (wsDir) {
+                        runActivateWeScene(wsDir, 'close', '', '', 'AGY_BG_A').catch(() => {});
+                    }
+                }
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+            res.end('{"ok":true}');
             return;
         }
 
@@ -667,8 +943,7 @@ function startMediaServer() {
             const vol = Math.max(0, Math.min(100, Math.round(Number(parsedUrl.searchParams.get('volume') || 0) || 0)));
             const wsDir = resolveWeWorkshopDir() || ROOT_DIR;
             const scriptPy = path.join(ROOT_DIR, 'scripts', 'activate_we_scene.py');
-            const pyCandidates = ['C:\\Python314\\python.exe', 'python', 'python3'];
-            const pyExe = pyCandidates.find((p) => p === 'python' || p === 'python3' || fs.existsSync(p)) || 'python';
+            const pyExe = resolvePythonExe();
             execFile(pyExe, [scriptPy, wsDir, 'volume', String(vol)], { timeout: 5000, windowsHide: true }, (err, stdout) => {
                 if (err) {
                     res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -741,9 +1016,17 @@ function startMediaServer() {
                 return job;
             };
             const sendFileAsDataUrl = (filePath, mime) => {
-                const buf = fs.readFileSync(filePath);
-                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-                res.end(JSON.stringify({ ok: true, dataUrl: `data:${mime};base64,${buf.toString('base64')}` }));
+                fs.promises.readFile(filePath)
+                    .then((buf) => {
+                        if (res.writableEnded) return;
+                        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+                        res.end(JSON.stringify({ ok: true, dataUrl: `data:${mime};base64,${buf.toString('base64')}` }));
+                    })
+                    .catch(() => {
+                        if (res.writableEnded) return;
+                        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+                        res.end(JSON.stringify({ ok: false }));
+                    });
             };
             try {
                 if (relFile === '__pkg__') {
@@ -756,13 +1039,19 @@ function startMediaServer() {
                         return;
                     }
                     if (found.pkgSlice.length <= 24 * 1024 * 1024) {
-                        const fd = fs.openSync(pkgPath, 'r');
-                        const buf = Buffer.alloc(found.pkgSlice.length);
-                        fs.readSync(fd, buf, 0, buf.length, found.pkgSlice.offset);
-                        fs.closeSync(fd);
-                        const mime = found.pkgSlice.mime || 'application/octet-stream';
-                        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-                        res.end(JSON.stringify({ ok: true, dataUrl: `data:${mime};base64,${buf.toString('base64')}` }));
+                        let fd = null;
+                        try {
+                            fd = fs.openSync(pkgPath, 'r');
+                            const buf = Buffer.alloc(found.pkgSlice.length);
+                            fs.readSync(fd, buf, 0, buf.length, found.pkgSlice.offset);
+                            const mime = found.pkgSlice.mime || 'application/octet-stream';
+                            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+                            res.end(JSON.stringify({ ok: true, dataUrl: `data:${mime};base64,${buf.toString('base64')}` }));
+                        } finally {
+                            if (fd !== null) {
+                                try { fs.closeSync(fd); } catch (_) {}
+                            }
+                        }
                         return;
                     }
                     if (found.pkgSlice.mediaKind === 'video') {
@@ -772,15 +1061,27 @@ function startMediaServer() {
                             return;
                         }
                         if (!fs.existsSync(cacheDir)) fs.mkdirSync(cacheDir, { recursive: true });
-                        const tmpSrc = path.join(cacheDir, `${id}_pkg.src.mp4`);
+                        const tmpSrc = path.join(cacheDir, `${id}_pkg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.src.mp4`);
                         const readStream = fs.createReadStream(pkgPath, {
                             start: found.pkgSlice.offset,
                             end: found.pkgSlice.offset + found.pkgSlice.length - 1,
                         });
                         const writeStream = fs.createWriteStream(tmpSrc);
+                        const onStreamErr = () => {
+                            try { readStream.destroy(); } catch (_) {}
+                            try { writeStream.destroy(); } catch (_) {}
+                            try { fs.unlinkSync(tmpSrc); } catch (_) {}
+                            if (!res.writableEnded) {
+                                res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+                                res.end(JSON.stringify({ ok: false }));
+                            }
+                        };
+                        readStream.on('error', onStreamErr);
+                        writeStream.on('error', onStreamErr);
                         readStream.pipe(writeStream);
                         writeStream.on('finish', () => {
                             transcodeToMp4(tmpSrc, cachedMp4, true).then((ok) => {
+                                if (res.writableEnded) return;
                                 if (ok && fs.existsSync(cachedMp4)) {
                                     sendFileAsDataUrl(cachedMp4, 'video/mp4');
                                 } else {
@@ -789,24 +1090,25 @@ function startMediaServer() {
                                 }
                             });
                         });
-                        writeStream.on('error', () => {
-                            res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-                            res.end(JSON.stringify({ ok: false }));
-                        });
                         return;
                     }
                     res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
                     res.end(JSON.stringify({ ok: false }));
                     return;
                 }
-                const itemDir = path.join(wsDir, id);
+                const itemDir = path.resolve(wsDir, id);
                 const fullPath = path.resolve(itemDir, relFile);
-                if (!fullPath.startsWith(itemDir) || !fs.existsSync(fullPath)) {
+                if (!isPathInsideDir(itemDir, fullPath) || !fs.existsSync(fullPath)) {
                     res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
                     res.end(JSON.stringify({ ok: false }));
                     return;
                 }
                 const stat = fs.statSync(fullPath);
+                if (!stat.isFile()) {
+                    res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+                    res.end(JSON.stringify({ ok: false }));
+                    return;
+                }
                 const ext = path.extname(fullPath).toLowerCase();
                 if (stat.size > 24 * 1024 * 1024) {
                     if (['.mp4', '.webm', '.mov', '.mkv'].includes(ext)) {
@@ -880,13 +1182,7 @@ function startMediaServer() {
             res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
             res.end(JSON.stringify({ ok: true, mode }));
             setTimeout(() => {
-                if (mode === 'uninstall') {
-                    const pluginDir = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'antigravity-custom-theme-plugin');
-                    try {
-                        if (fs.existsSync(pluginDir)) fs.rmSync(pluginDir, { recursive: true, force: true });
-                    } catch (_) {}
-                }
-                shutdown(`User requested kill (${mode})`);
+                enterSessionStandby(mode);
             }, 150);
             return;
         }
@@ -934,32 +1230,29 @@ function startMediaServer() {
                 const contentType = found.pkgSlice.mime || 'application/octet-stream';
                 const range = req.headers.range;
                 if (range) {
-                    const match = String(range).match(/bytes=(\d*)-(\d*)/);
-                    if (match) {
-                        const start = match[1] ? parseInt(match[1], 10) : 0;
-                        const end = match[2] ? Math.min(parseInt(match[2], 10), total - 1) : total - 1;
-                        if (start >= total || start > end) {
-                            res.writeHead(416, { 'Content-Range': `bytes */${total}` });
-                            res.end();
-                            return;
-                        }
-                        res.writeHead(206, {
-                            'Content-Range': `bytes ${start}-${end}/${total}`,
-                            'Accept-Ranges': 'bytes',
-                            'Content-Length': end - start + 1,
-                            'Content-Type': contentType,
-                            'Cache-Control': 'public, max-age=3600',
-                        });
-                        if (req.method === 'HEAD') {
-                            res.end();
-                            return;
-                        }
-                        const stream = fs.createReadStream(pkgPath, { start: sliceOffset + start, end: sliceOffset + end });
-                        res.on('close', () => stream.destroy());
-                        stream.on('error', () => res.destroy());
-                        stream.pipe(res);
+                    const parsedRange = parseRangeHeader(range, total);
+                    if (parsedRange.invalid) {
+                        res.writeHead(416, { 'Content-Range': `bytes */${total}` });
+                        res.end();
                         return;
                     }
+                    const { start, end } = parsedRange;
+                    res.writeHead(206, {
+                        'Content-Range': `bytes ${start}-${end}/${total}`,
+                        'Accept-Ranges': 'bytes',
+                        'Content-Length': end - start + 1,
+                        'Content-Type': contentType,
+                        'Cache-Control': 'public, max-age=3600',
+                    });
+                    if (req.method === 'HEAD') {
+                        res.end();
+                        return;
+                    }
+                    const stream = fs.createReadStream(pkgPath, { start: sliceOffset + start, end: sliceOffset + end });
+                    res.on('close', () => stream.destroy());
+                    stream.on('error', () => res.destroy());
+                    stream.pipe(res);
+                    return;
                 }
                 res.writeHead(200, {
                     'Accept-Ranges': 'bytes',
@@ -967,7 +1260,7 @@ function startMediaServer() {
                     'Content-Type': contentType,
                     'Cache-Control': 'public, max-age=3600',
                 });
-                if (req.method === 'HEAD') {
+                if (req.method === 'HEAD' || total <= 0) {
                     res.end();
                     return;
                 }
@@ -980,7 +1273,7 @@ function startMediaServer() {
 
             const itemDir = path.resolve(wsDir, id);
             const fullPath = path.resolve(itemDir, relPath);
-            if (!fullPath.startsWith(itemDir + path.sep) && fullPath !== itemDir) {
+            if (!isPathInsideDir(itemDir, fullPath)) {
                 res.writeHead(403);
                 res.end('Forbidden');
                 return;
@@ -1006,32 +1299,29 @@ function startMediaServer() {
             const range = req.headers.range;
 
             if (range) {
-                const match = String(range).match(/bytes=(\d*)-(\d*)/);
-                if (match) {
-                    const start = match[1] ? parseInt(match[1], 10) : 0;
-                    const end = match[2] ? Math.min(parseInt(match[2], 10), total - 1) : total - 1;
-                    if (start >= total || start > end) {
-                        res.writeHead(416, { 'Content-Range': `bytes */${total}` });
-                        res.end();
-                        return;
-                    }
-                    res.writeHead(206, {
-                        'Content-Range': `bytes ${start}-${end}/${total}`,
-                        'Accept-Ranges': 'bytes',
-                        'Content-Length': end - start + 1,
-                        'Content-Type': contentType,
-                        'Cache-Control': 'public, max-age=3600',
-                    });
-                    if (req.method === 'HEAD') {
-                        res.end();
-                        return;
-                    }
-                    const stream = fs.createReadStream(fullPath, { start, end });
-                    res.on('close', () => stream.destroy());
-                    stream.on('error', () => res.destroy());
-                    stream.pipe(res);
+                const parsedRange = parseRangeHeader(range, total);
+                if (parsedRange.invalid) {
+                    res.writeHead(416, { 'Content-Range': `bytes */${total}` });
+                    res.end();
                     return;
                 }
+                const { start, end } = parsedRange;
+                res.writeHead(206, {
+                    'Content-Range': `bytes ${start}-${end}/${total}`,
+                    'Accept-Ranges': 'bytes',
+                    'Content-Length': end - start + 1,
+                    'Content-Type': contentType,
+                    'Cache-Control': 'public, max-age=3600',
+                });
+                if (req.method === 'HEAD') {
+                    res.end();
+                    return;
+                }
+                const stream = fs.createReadStream(fullPath, { start, end });
+                res.on('close', () => stream.destroy());
+                stream.on('error', () => res.destroy());
+                stream.pipe(res);
+                return;
             }
 
             res.writeHead(200, {
@@ -1040,7 +1330,7 @@ function startMediaServer() {
                 'Content-Type': contentType,
                 'Cache-Control': 'public, max-age=3600',
             });
-            if (req.method === 'HEAD') {
+            if (req.method === 'HEAD' || total <= 0) {
                 res.end();
                 return;
             }
@@ -1059,6 +1349,7 @@ function startMediaServer() {
         const addr = mediaServer.address();
         mediaPort = addr && typeof addr === 'object' ? addr.port : 0;
         log(`Local Wallpaper Engine media server listening on http://127.0.0.1:${mediaPort}`);
+        if (typeof onListening === 'function') onListening();
     });
     mediaServer.on('error', (err) => {
         log(`Media server error: ${err.message}`);
@@ -1194,8 +1485,13 @@ function buildInjectedSource(isCodex = false) {
 
     const cfgJson = JSON.stringify(readConfig(isCodex));
     const mediaBase = mediaPort ? `http://127.0.0.1:${mediaPort}` : '';
-    const payloadCode = fs.readFileSync(PAYLOAD_PATH, 'utf8');
-    return `window.__AGY_INITIAL_CONFIG__ = ${cfgJson};\nwindow.__AGY_MEDIA_BASE__ = ${JSON.stringify(mediaBase)};\n${payloadCode}`;
+    const dx11BlockedUa = !isCodex && isDx11BlockedForCurrentBuild() ? String(readRuntimeState().dx11BlockedUa || '') : '';
+    const sig = getPayloadStatSig();
+    if (!cachedPayloadCode || cachedPayloadSig !== sig) {
+        cachedPayloadCode = fs.readFileSync(PAYLOAD_PATH, 'utf8');
+        cachedPayloadSig = sig;
+    }
+    return `window.__AGY_INITIAL_CONFIG__ = ${cfgJson};\nwindow.__AGY_MEDIA_BASE__ = ${JSON.stringify(mediaBase)};\nwindow.__AGY_API_TOKEN__ = ${JSON.stringify(API_TOKEN)};\nwindow.__AGY_DX11_BLOCKED_UA__ = ${JSON.stringify(dx11BlockedUa)};\n${cachedPayloadCode}`;
 }
 
 function getPortInfo() {
@@ -1247,10 +1543,11 @@ function ensureWindowsShortcutsAndRelaunchIfNeeded() {
         const psScript = `
 $ErrorActionPreference = 'SilentlyContinue'
 $wsh = New-Object -ComObject WScript.Shell
+$desktop = [Environment]::GetFolderPath('Desktop')
 $shortcuts = @(
     "$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Antigravity.lnk",
     "$env:APPDATA\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar\\Antigravity.lnk",
-    "$env:USERPROFILE\\Desktop\\Antigravity.lnk"
+    (Join-Path $desktop 'Antigravity.lnk')
 )
 foreach ($p in $shortcuts) {
     if (Test-Path $p) {
@@ -1261,24 +1558,14 @@ foreach ($p in $shortcuts) {
         }
     }
 }
-$mainProc = Get-CimInstance Win32_Process -Filter "Name = 'Antigravity.exe'" | Where-Object { $_.CommandLine -notmatch '--type=' -and $_.CommandLine -notmatch 'register_loader' -and $_.CommandLine -notmatch 'mcp_entry' } | Select-Object -First 1
-if ($mainProc -and $mainProc.CommandLine -notmatch 'remote-debugging-port') {
-    $ageSec = ((Get-Date) - $mainProc.CreationDate).TotalSeconds
-    if ($mainProc.CommandLine -match '--updated' -or $ageSec -lt 35) {
-        $exe = "$env:LOCALAPPDATA\\Programs\\antigravity\\Antigravity.exe"
-        if (Test-Path $exe) {
-            Stop-Process -Name Antigravity -Force
-            Start-Sleep -Milliseconds 600
-            Start-Process -FilePath $exe -ArgumentList '--remote-debugging-port=0'
-        }
-    }
-}
 `;
-        execFileSync('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psScript], {
+        execFile('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psScript], {
             timeout: 7000,
             windowsHide: true,
+        }, (err) => {
+            if (err) log(`Shortcut self-heal check error: ${err.message}`);
+            else log('Verified Windows shortcuts carry --remote-debugging-port=0.');
         });
-        log('Verified Windows shortcuts carry --remote-debugging-port=0.');
     } catch (err) {
         log(`Shortcut self-heal check error: ${err.message}`);
     }
@@ -1289,7 +1576,7 @@ function createSession(target) {
     let nextId = 1;
     const pending = new Map();
     const isCodexTarget = String(target.url || '').startsWith('app://');
-    const session = { id: target.id, ws, target, isCodex: isCodexTarget };
+    const session = { id: target.id, ws, target, isCodex: isCodexTarget, newDocScriptId: null };
     sessions.set(target.id, session);
 
     function send(method, params = {}) {
@@ -1305,10 +1592,23 @@ function createSession(target) {
     }
 
     session.send = send;
+    session.updateNewDocScript = async (src) => {
+        if (!src) return;
+        try {
+            if (session.newDocScriptId) {
+                await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: session.newDocScriptId }).catch(() => {});
+                session.newDocScriptId = null;
+            }
+            const added = await send('Page.addScriptToEvaluateOnNewDocument', { source: src });
+            if (added && added.identifier) session.newDocScriptId = added.identifier;
+        } catch (_) {}
+    };
     session.reinject = async () => {
+        if (sessionPaused) return;
         const src = buildInjectedSource(isCodexTarget);
         if (!src) return;
         try {
+            await session.updateNewDocScript(src);
             await send('Runtime.evaluate', { expression: src, awaitPromise: false });
         } catch (_) {}
     };
@@ -1335,16 +1635,22 @@ function createSession(target) {
                 const reqId = req.reqId;
                 const reqPath = String(req.path || '');
                 if (reqId && reqPath.startsWith('/') && mediaPort) {
-                    http.get(`http://127.0.0.1:${mediaPort}${reqPath}`, (r) => {
-                        let body = '';
-                        r.on('data', (c) => { body += c; });
-                        r.on('end', () => {
-                            send('Runtime.evaluate', {
-                                expression: `window.__AGY_BRIDGE_RESOLVE__&&window.__AGY_BRIDGE_RESOLVE__(${JSON.stringify(reqId)},${JSON.stringify(body)})`,
-                                awaitPromise: false,
-                            }).catch(() => {});
-                        });
-                    }).on('error', (err) => {
+                    const bridgeReq = http.get(
+                        `http://127.0.0.1:${mediaPort}${reqPath}`,
+                        { timeout: 35000, headers: { 'X-AGY-Token': API_TOKEN } },
+                        (r) => {
+                            let body = '';
+                            r.on('data', (c) => { body += c; });
+                            r.on('end', () => {
+                                send('Runtime.evaluate', {
+                                    expression: `window.__AGY_BRIDGE_RESOLVE__&&window.__AGY_BRIDGE_RESOLVE__(${JSON.stringify(reqId)},${JSON.stringify(body)})`,
+                                    awaitPromise: false,
+                                }).catch(() => {});
+                            });
+                        }
+                    );
+                    bridgeReq.on('timeout', () => bridgeReq.destroy(new Error('Bridge HTTP timeout')));
+                    bridgeReq.on('error', (err) => {
                         send('Runtime.evaluate', {
                             expression: `window.__AGY_BRIDGE_RESOLVE__&&window.__AGY_BRIDGE_RESOLVE__(${JSON.stringify(reqId)},${JSON.stringify(JSON.stringify({ ok: false, error: err.message }))})`,
                             awaitPromise: false,
@@ -1376,11 +1682,17 @@ function createSession(target) {
         }
 
         if (msg.method === 'Page.frameNavigated' && msg.params && msg.params.frame && !msg.params.frame.parentId) {
-            await session.reinject();
+            if (!sessionPaused && !session.newDocScriptId) {
+                await session.reinject();
+            }
         }
     });
 
     ws.addEventListener('open', async () => {
+        if (sessionPaused) {
+            try { ws.close(); } catch (_) {}
+            return;
+        }
         try {
             await send('Page.enable');
             await send('Runtime.enable');
@@ -1394,7 +1706,7 @@ function createSession(target) {
 
             const src = buildInjectedSource(isCodexTarget);
             if (src) {
-                await send('Page.addScriptToEvaluateOnNewDocument', { source: src });
+                await session.updateNewDocScript(src);
                 await send('Runtime.evaluate', { expression: src, awaitPromise: false });
             }
             hasEverAttached = true;
@@ -1410,7 +1722,9 @@ function createSession(target) {
             p.reject(new Error('WebSocket closed'));
         }
         pending.clear();
-        sessions.delete(target.id);
+        if (sessions.get(target.id) === session) {
+            sessions.delete(target.id);
+        }
     };
     ws.addEventListener('close', cleanup);
     ws.addEventListener('error', cleanup);
@@ -1441,10 +1755,7 @@ function probeCodexPortAsync() {
     codexProbeInFlight = true;
     return new Promise((resolve) => {
         try {
-            const allowRelaunch = getInstallTargets().has('codex') && Date.now() - lastCodexRelaunch > 25000;
-            const psScript = allowRelaunch
-                ? "$p = Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -EA 0 | Where-Object { (Get-Process -Id $_.OwningProcess -EA 0).ProcessName -match '^ChatGPT|chatgpt-desktop' } | Select-Object -First 1 -ExpandProperty LocalPort; if ($p) { $p } else { $procs = Get-CimInstance Win32_Process -Filter \"Name='ChatGPT.exe' OR Name='chatgpt-desktop.exe'\" -EA 0; $hasFlag = $procs | Where-Object { $_.CommandLine -match 'remote-debugging-port' } | Select-Object -First 1; if (-not $hasFlag) { $main = $procs | Where-Object { $_.Name -eq 'ChatGPT.exe' -and $_.CommandLine -notmatch '--type=' -and $_.CreationDate -lt (Get-Date).AddSeconds(-4) } | Select-Object -First 1; if ($main) { $alias = Join-Path $env:LOCALAPPDATA 'Microsoft\\WindowsApps\\chatgpt-desktop.exe'; if (Test-Path $alias) { Get-Process -Name 'ChatGPT' -EA 0 | ForEach-Object { try { $_.CloseMainWindow() | Out-Null } catch {} }; Start-Sleep -Milliseconds 600; Stop-Process -Name 'ChatGPT' -Force -EA 0; for ($i=0; $i -lt 10 -and (Get-Process -Name 'ChatGPT' -EA 0); $i++) { Start-Sleep -Milliseconds 200 }; Start-Process -FilePath $alias -ArgumentList '--remote-debugging-port=0' -WorkingDirectory $env:USERPROFILE; Write-Output 'RELAUNCHED' } } } }"
-                : "Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -EA 0 | Where-Object { (Get-Process -Id $_.OwningProcess -EA 0).ProcessName -match '^ChatGPT|chatgpt-desktop' } | Select-Object -First 1 -ExpandProperty LocalPort";
+            const psScript = "Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -EA 0 | Where-Object { (Get-Process -Id $_.OwningProcess -EA 0).ProcessName -match '^ChatGPT|chatgpt-desktop' } | Select-Object -First 1 -ExpandProperty LocalPort";
             const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
             execFile(
                 'powershell.exe',
@@ -1456,14 +1767,7 @@ function probeCodexPortAsync() {
                         resolve(null);
                         return;
                     }
-                    const out = String(stdout || '').trim();
-                    if (out === 'RELAUNCHED') {
-                        lastCodexRelaunch = Date.now();
-                        log('Relaunched Codex App with --remote-debugging-port=0 for auto-theming.');
-                        resolve(null);
-                        return;
-                    }
-                    const p = parseInt(out, 10);
+                    const p = parseInt(String(stdout || '').trim(), 10);
                     resolve(Number.isFinite(p) && p > 0 ? p : null);
                 }
             );
@@ -1476,7 +1780,7 @@ function probeCodexPortAsync() {
 
 async function fetchCodexPages() {
     if (process.platform !== 'win32') return [];
-    if (!codexPort && Date.now() - lastCodexProbe > 4000) {
+    if (!codexPort && Date.now() - lastCodexProbe > 10000) {
         lastCodexProbe = Date.now();
         codexPort = await probeCodexPortAsync();
         codexPortFailures = 0;
@@ -1502,20 +1806,27 @@ async function fetchCodexPages() {
 }
 
 async function scanPages() {
+    if (scanInFlight || sessionPaused) return;
+    scanInFlight = true;
+    try {
+        await scanPagesInner();
+    } finally {
+        scanInFlight = false;
+    }
+}
+
+async function scanPagesInner() {
     totalScans++;
     const installTargets = getInstallTargets();
     const codexEnabled = installTargets.has('codex');
-    const codexPages = await fetchCodexPages();
+    // Always discover and attach Antigravity pages FIRST so Codex PowerShell probing never delays Antigravity theming!
     const info = getPortInfo();
     let agyPages = [];
+    let agyReadyToAttach = false;
     if (!info) {
         consecutivePortFailures++;
         if (consecutivePortFailures === 2 && !hasEverAttached && installTargets.has('antigravity')) {
             ensureWindowsShortcutsAndRelaunchIfNeeded();
-        }
-        if (!codexEnabled && codexPages.length === 0 && ((hasEverAttached && consecutivePortFailures >= 2) || totalScans > 40)) {
-            shutdown('Antigravity DevToolsActivePort unavailable');
-            return;
         }
     } else {
         if (lastPort !== null && lastPort !== info.port) {
@@ -1540,14 +1851,30 @@ async function scanPages() {
                     if (url.startsWith('devtools://') || url.startsWith('chrome-extension://')) return false;
                     return url.includes('127.0.0.1') || url.includes('workbench') || url.includes('launchpad');
                 });
+                agyReadyToAttach = true;
             }
         } catch (_) {
             consecutivePortFailures++;
-            if (!codexEnabled && codexPages.length === 0 && ((hasEverAttached && consecutivePortFailures >= 2) || (totalScans > 25 && consecutivePortFailures >= 4))) {
-                shutdown('Antigravity closed (CDP port unreachable)');
-                return;
-            }
         }
+    }
+
+    // Attach newly discovered Antigravity pages immediately without waiting on Codex probing
+    for (const page of agyPages) {
+        if (!sessions.has(page.id)) {
+            createSession(page);
+        }
+    }
+
+    // Only probe Codex when explicitly enabled in .install-targets.json
+    const codexPages = codexEnabled ? await fetchCodexPages() : [];
+
+    if (!info && !codexEnabled && codexPages.length === 0 && ((hasEverAttached && consecutivePortFailures >= 2) || totalScans > 40)) {
+        shutdown('Antigravity DevToolsActivePort unavailable');
+        return;
+    }
+    if (info && !agyReadyToAttach && !codexEnabled && codexPages.length === 0 && ((hasEverAttached && consecutivePortFailures >= 2) || (totalScans > 25 && consecutivePortFailures >= 4))) {
+        shutdown('Antigravity closed (CDP port unreachable)');
+        return;
     }
 
     const pages = [...agyPages, ...codexPages];
@@ -1568,15 +1895,31 @@ async function scanPages() {
     }
 }
 
+function getPayloadStatSig() {
+    try {
+        if (!fs.existsSync(PAYLOAD_PATH)) return null;
+        const st = fs.statSync(PAYLOAD_PATH);
+        return `${Math.round(st.mtimeMs)}:${st.size}`;
+    } catch (_) {
+        return null;
+    }
+}
+
+let lastPayloadSig = null;
+
 function watchPayload() {
     try {
         if (!fs.existsSync(DIST_DIR)) {
             fs.mkdirSync(DIST_DIR, { recursive: true });
         }
+        lastPayloadSig = getPayloadStatSig();
         fs.watch(DIST_DIR, (_eventType, filename) => {
             if (filename && filename !== 'theme_payload.js') return;
             clearTimeout(reloadTimer);
             reloadTimer = setTimeout(() => {
+                const nextSig = getPayloadStatSig();
+                if (!nextSig || nextSig === lastPayloadSig) return;
+                lastPayloadSig = nextSig;
                 log('Detected dist/theme_payload.js update; hot-reloading attached pages.');
                 for (const s of sessions.values()) {
                     s.reinject();
@@ -1588,20 +1931,77 @@ function watchPayload() {
     }
 }
 
+function scheduleNextScan() {
+    if (scanTimer) clearTimeout(scanTimer);
+    scanTimer = setTimeout(async () => {
+        await scanPages();
+        if (!sessionPaused) scheduleNextScan();
+    }, 1200);
+}
+
 function closeAgyBgWindowSync() {
+    if (process.platform !== 'win32' || !dx11Used) return;
     try {
         const wsDir = resolveWeWorkshopDir();
         if (!wsDir) return;
         const scriptPy = path.join(ROOT_DIR, 'scripts', 'activate_we_scene.py');
         if (!fs.existsSync(scriptPy)) return;
-        const pyCandidates = ['C:\\Python314\\python.exe', 'python', 'python3'];
-        const pyExe = pyCandidates.find((p) => p === 'python' || p === 'python3' || fs.existsSync(p)) || 'python';
+        const pyExe = resolvePythonExe();
         execFileSync(pyExe, [scriptPy, wsDir, 'close'], { timeout: 2500, windowsHide: true });
+        dx11Used = false;
     } catch (_) {}
+}
+
+async function enterSessionStandby(mode) {
+    sessionPaused = true;
+    if (scanTimer) {
+        clearTimeout(scanTimer);
+        scanTimer = null;
+    }
+    log(`Entering paused standby on user request (${mode}).`);
+    for (const s of Array.from(sessions.values())) {
+        try {
+            if (s.newDocScriptId) {
+                await s.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: s.newDocScriptId }).catch(() => {});
+                s.newDocScriptId = null;
+            }
+            s.ws.close();
+        } catch (_) {}
+    }
+    sessions.clear();
+    closeAgyBgWindowSync();
+
+    if (mode === 'uninstall') {
+        const pluginDir = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'antigravity-custom-theme-plugin');
+        try {
+            if (fs.existsSync(pluginDir)) fs.rmSync(pluginDir, { recursive: true, force: true });
+        } catch (_) {}
+        if (process.platform === 'win32') {
+            try {
+                const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+                for (const name of ['AntigravityCustomTheme.lnk', 'CodexCustomTheme.lnk']) {
+                    const lnk = path.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', name);
+                    if (fs.existsSync(lnk)) fs.unlinkSync(lnk);
+                }
+                execFileSync('schtasks', ['/Delete', '/TN', 'AntigravityCodexCustomTheme', '/F'], { timeout: 3000, windowsHide: true, stdio: 'ignore' });
+            } catch (_) {}
+        }
+    }
+
+    // When managed by Antigravity's native sidecar supervisor (restart_policy=always), stay parked silently
+    // so the supervisor never respawns & re-injects during this Antigravity session.
+    const managedBySidecar = Number.isFinite(parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || '', 10));
+    if (!managedBySidecar) {
+        shutdown(`User requested kill (${mode})`);
+    }
 }
 
 function shutdown(signal) {
     log(`Shutting down on ${signal}.`);
+    if (scanTimer) {
+        clearTimeout(scanTimer);
+        scanTimer = null;
+    }
     closeAgyBgWindowSync();
     if (mediaServer) {
         try {
@@ -1624,9 +2024,12 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('exit', removePidLock);
 
 log(`Theme daemon started (PID ${process.pid}, platform=${process.platform}, portFile=${resolvePortFile()}).`);
-startMediaServer();
 watchPayload();
-setTimeout(() => {
-    scanPages();
-    setInterval(scanPages, 1500);
-}, 120);
+startMediaServer(() => {
+    scanPages().finally(() => {
+        if (!sessionPaused) scheduleNextScan();
+    });
+    setTimeout(() => {
+        if (!sessionPaused) prewarmConfiguredScene();
+    }, 40);
+});

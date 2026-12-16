@@ -12,6 +12,7 @@ import base64
 import io
 import json
 import mimetypes
+import os
 import sys
 import urllib.parse
 from pathlib import Path
@@ -113,7 +114,9 @@ def build_payload(themes_path: Path, engine_path: Path, out_path: Path, max_dim:
         copied = dict(cfg)
         for key in ASSET_KEYS:
             if key in copied:
-                target_dim = min(max_dim, AVATAR_MAX_DIM) if key in AVATAR_KEYS else max_dim
+                target_dim = AVATAR_MAX_DIM if key in AVATAR_KEYS else max_dim
+                if key in AVATAR_KEYS and max_dim > 0:
+                    target_dim = min(max_dim, AVATAR_MAX_DIM)
                 copied[key] = resolve_asset_value(copied[key], themes_dir, target_dim)
         resolved_themes[name] = copied
 
@@ -128,7 +131,9 @@ def build_payload(themes_path: Path, engine_path: Path, out_path: Path, max_dim:
     compiled = engine_src.replace(PLACEHOLDER, themes_json, 1)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(compiled, encoding="utf-8")
+    tmp_path = out_path.with_suffix(".js.tmp")
+    tmp_path.write_text(compiled, encoding="utf-8")
+    os.replace(tmp_path, out_path)
 
     size_kb = out_path.stat().st_size / 1024.0
     print(

@@ -45,7 +45,7 @@ function resolvePortFile() {
 
 function fetchJson(url) {
     return new Promise((resolve, reject) => {
-        http.get(url, { timeout: 2500 }, (res) => {
+        const req = http.get(url, { timeout: 2500 }, (res) => {
             let body = '';
             res.on('data', (c) => {
                 body += c;
@@ -57,7 +57,9 @@ function fetchJson(url) {
                     reject(err);
                 }
             });
-        }).on('error', reject);
+        });
+        req.on('timeout', () => req.destroy(new Error('HTTP timeout')));
+        req.on('error', reject);
     });
 }
 
@@ -112,14 +114,21 @@ const INSPECT_EXPR = `(() => {
     const liveBlurScrollers = scrollers.filter((el) => /blur\\(/i.test(getComputedStyle(el).backdropFilter || ''));
     const shellBackdrop = shellEl ? (getComputedStyle(shellEl).backdropFilter || 'none') : 'none';
     const hasLiveBlurRule = /blur\\(/i.test(shellBackdrop) || liveBlurScrollers.length > 0;
+    const liveLayer = document.getElementById('agy-live-wp-layer');
+    const liveVid = document.getElementById('agy-live-wp-video');
+    const liveGl = document.getElementById('agy-live-wp-webgl');
     return {
         url: location.href,
         viewport: { width: window.innerWidth, height: window.innerHeight },
         themeActive: Boolean(styleEl),
         activeTheme: localStorage.getItem('agy_theme_v3') || null,
         shellFound: Boolean(shellEl),
-        liveWpActive: Boolean(document.getElementById('agy-live-wp-layer')),
-        shellBgImagePresent: Boolean(document.getElementById('agy-live-wp-layer')) || (shellEl ? getComputedStyle(shellEl).backgroundImage !== 'none' : false),
+        liveWpActive: Boolean(liveLayer),
+        liveWpMode: liveVid ? (liveVid.srcObject ? 'dx11-video' : 'video') : (liveGl ? 'webgl-fallback' : 'none'),
+        dx11Unsupported: Boolean(window.__AGY_DX11_UNSUPPORTED__),
+        liveVideoState: liveVid ? { w: liveVid.videoWidth, h: liveVid.videoHeight, paused: liveVid.paused, opacity: liveVid.style.opacity } : null,
+        liveGlState: liveGl ? { w: liveGl.width, h: liveGl.height, hasEngine: Boolean(window.__AGY_SCENE_ENGINE__) } : null,
+        shellBgImagePresent: Boolean(liveLayer) || (shellEl ? getComputedStyle(shellEl).backgroundImage !== 'none' : false),
         hasBrowserHole: document.body.dataset.hasBrowserHole || null,
         shellHoleActive: shellEl ? shellEl.getAttribute('data-agy-hole-active') : null,
         mainGridFound: Boolean(mainGrid),
@@ -145,7 +154,7 @@ function probeCodexPort() {
                 '-WindowStyle',
                 'Hidden',
                 '-Command',
-                "Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -EA 0 | Where-Object { (Get-Process -Id $_.OwningProcess -EA 0).ProcessName -eq 'ChatGPT' } | Select-Object -First 1 -ExpandProperty LocalPort",
+                "Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -EA 0 | Where-Object { (Get-Process -Id $_.OwningProcess -EA 0).ProcessName -match '^ChatGPT|chatgpt-desktop' } | Select-Object -First 1 -ExpandProperty LocalPort",
             ],
             { encoding: 'utf8', timeout: 2500, windowsHide: true }
         ).trim();
@@ -168,7 +177,8 @@ async function main() {
                 const port = parseInt(fs.readFileSync(portFile, 'utf8').trim().split(/\r?\n/)[0], 10);
                 const targets = await fetchJson(`http://127.0.0.1:${port}/json`);
                 for (const t of (Array.isArray(targets) ? targets : [])) {
-                    if (t && t.type === 'page' && t.webSocketDebuggerUrl && String(t.url || '').includes('127.0.0.1')) {
+                    const url = String((t && t.url) || '');
+                    if (t && t.type === 'page' && t.webSocketDebuggerUrl && !url.startsWith('devtools://') && !url.startsWith('chrome-extension://') && (url.includes('127.0.0.1') || url.includes('workbench') || url.includes('launchpad'))) {
                         pages.push({ app: 'antigravity', ...t });
                     }
                 }

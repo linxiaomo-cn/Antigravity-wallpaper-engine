@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ANTIGRAVITY × GEMINI — Hakimi Celestial Blade Sequence</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <canvas id="gl-canvas"></canvas>
+
+  <div id="hud-layer" aria-hidden="true">
+    <!-- Center Cosmic Title Block (Crowned by the 3D Crystalline Gemini Star Emblem!) -->
+    <header id="title-block" class="title-block">
+      <div class="title-glow-backdrop"></div>
+      <div class="title-wrap">
+        <h1 id="main-title" class="main-title">ANTIGRAVITY</h1>
+        <div id="title-sheen" class="title-sheen"></div>
+      </div>
+      <div id="title-divider" class="title-divider">
+        <span class="divider-line left"></span>
+        <svg class="divider-star" viewBox="0 0 24 24">
+          <path d="M12 1.5C13.1 7.6 16.4 10.9 22.5 12C16.4 13.1 13.1 16.4 12 22.5C10.9 16.4 7.6 13.1 1.5 12C7.6 10.9 10.9 7.6 12 1.5Z" />
+        </svg>
+        <span class="divider-line right"></span>
+      </div>
+      <p id="subtitle" class="subtitle">
+        <span class="sub-word">BRIDGE</span>
+        <span class="sub-dot"></span>
+        <span class="sub-word">CONNECT</span>
+        <span class="sub-dot"></span>
+        <span class="sub-word">EMPOWER</span>
+      </p>
+      <div id="gemini-tag" class="gemini-tag">
+        <span class="gemini-tag-line"></span>
+        <span class="gemini-tag-text">POWERED BY GEMINI</span>
+        <span class="gemini-tag-line"></span>
+      </div>
+    </header>
+
+    <!-- Lower-Center Futuristic 4-Node Initialization HUD -->
+    <section id="init-hud" class="init-hud">
+      <div class="hud-scrim"></div>
+
+      <div class="status-header">
+        <svg id="status-star" class="status-star" viewBox="0 0 24 24">
+          <path d="M12 2C13 7.6 16.4 11 22 12C16.4 13 13 16.4 12 22C11 16.4 7.6 13 2 12C7.6 11 11 7.6 12 2Z" />
+        </svg>
+        <span id="status-text" class="status-text">INITIALIZING ANTIGRAVITY...</span>
+        <span id="status-percent" class="status-percent">00%</span>
+      </div>
+
+      <div class="progress-shell">
+        <div class="progress-track">
+          <div id="progress-fill" class="progress-fill"></div>
+          <div id="progress-comet" class="progress-comet"></div>
+        </div>
+        <div class="progress-ticks">
+          <span></span><span></span><span></span><span></span><span></span>
+        </div>
+      </div>
+
+      <div class="nodes-grid">
+        <div class="sys-node" id="node-network" data-key="network">
+          <div class="node-ring-wrap">
+            <div class="node-ripple"></div>
+            <svg class="node-ring-svg" viewBox="0 0 64 64">
+              <circle class="ring-track" cx="32" cy="32" r="27" />
+              <circle class="ring-arc-glow" cx="32" cy="32" r="27" />
+              <circle class="ring-arc" cx="32" cy="32" r="27" />
+            </svg>
+            <svg class="node-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9.2" />
+              <ellipse cx="12" cy="12" rx="4.2" ry="9.2" />
+              <path d="M3.2 9.2h17.6M3.2 14.8h17.6" />
+            </svg>
+          </div>
+          <div class="node-title">NETWORK</div>
+          <div class="node-state" id="state-network">STANDBY</div>
+        </div>
+
+        <div class="sys-node" id="node-bridge" data-key="bridge">
+          <div class="node-ring-wrap">
+            <div class="node-ripple"></div>
+            <svg class="node-ring-svg" viewBox="0 0 64 64">
+              <circle class="ring-track" cx="32" cy="32" r="27" />
+              <circle class="ring-arc-glow" cx="32" cy="32" r="27" />
+              <circle class="ring-arc" cx="32" cy="32" r="27" />
+            </svg>
+            <svg class="node-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10 13.5a4.5 4.5 0 0 0 6.36 0l2.14-2.14a4.5 4.5 0 0 0-6.36-6.36L10.8 6.3" />
+              <path d="M14 10.5a4.5 4.5 0 0 0-6.36 0L5.5 12.64a4.5 4.5 0 1 0 6.36 6.36l1.34-1.3" />
+            </svg>
+          </div>
+          <div class="node-title">BRIDGE</div>
+          <div class="node-state" id="state-bridge">STANDBY</div>
+        </div>
+
+        <div class="sys-node gemini-node" id="node-agent" data-key="agent">
+          <div class="node-ring-wrap">
+            <div class="node-ripple"></div>
+            <svg class="node-ring-svg" viewBox="0 0 64 64">
+              <circle class="ring-track" cx="32" cy="32" r="27" />
+              <circle class="ring-arc-glow" cx="32" cy="32" r="27" />
+              <circle class="ring-arc" cx="32" cy="32" r="27" />
+            </svg>
+            <svg class="node-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2.6C13.1 8 16 10.9 21.4 12C16 13.1 13.1 16 12 21.4C10.9 16 8 13.1 2.6 12C8 10.9 10.9 8 12 2.6Z" />
+              <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
+            </svg>
+          </div>
+          <div class="node-title">GEMINI AGENT</div>
+          <div class="node-state" id="state-agent">STANDBY</div>
+        </div>
+
+        <div class="sys-node" id="node-system" data-key="system">
+          <div class="node-ring-wrap">
+            <div class="node-ripple"></div>
+            <svg class="node-ring-svg" viewBox="0 0 64 64">
+              <circle class="ring-track" cx="32" cy="32" r="27" />
+              <circle class="ring-arc-glow" cx="32" cy="32" r="27" />
+              <circle class="ring-arc" cx="32" cy="32" r="27" />
+            </svg>
+            <svg class="node-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="12 2.8 19.8 7.3 19.8 16.7 12 21.2 4.2 16.7 4.2 7.3 12 2.8" />
+              <circle cx="12" cy="12" r="3.1" />
+            </svg>
+          </div>
+          <div class="node-title">SYSTEM</div>
+          <div class="node-state" id="state-system">STANDBY</div>
+        </div>
+      </div>
+
+      <div id="hardware-line" class="hardware-line">GEMINI CORE · 2560×1440 · 165Hz</div>
+    </section>
+
+    <!-- Pro 165Hz Performance & GPU Telemetry Overlay (zero backdrop-filter readback!) -->
+    <aside id="perf-overlay" class="perf-overlay hidden">
+      <div class="perf-head">
+        <span class="perf-dot"></span>
+        <span class="perf-label">TELEMETRY V2</span>
+        <span id="perf-fps" class="perf-fps">165.0 FPS</span>
+      </div>
+      <canvas id="perf-graph" width="216" height="42"></canvas>
+      <div class="perf-meta">
+        <div class="perf-row"><span>FRAME TIME</span><span id="perf-ms">6.06 ms</span></div>
+        <div class="perf-row"><span>RESOLUTION</span><span id="perf-res">2560×1440</span></div>
+        <div class="perf-row"><span>GPU</span><span id="perf-gpu">Detecting...</span></div>
+        <div class="perf-row"><span>TIMELINE</span><span id="perf-time">00.00s / 15.0s</span></div>
+      </div>
+    </aside>
+
+    <div id="hint-bar" class="hint-bar">
+      <span>ESC</span> 跳过 &nbsp;·&nbsp; <span>M</span> 静音 &nbsp;·&nbsp; <span>F</span> 帧率监控 &nbsp;·&nbsp; <span>R</span> 重播
+    </div>
+  </div>
+
+  <script type="module" src="./js/main.js"></script>
+</body>
+</html>

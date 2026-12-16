@@ -52,18 +52,30 @@ if ($NodeMajor -lt 22) {
     Write-Error "Node.js >= 22 is required (found v$NodeMajor at $NodeExe)."
 }
 
-if (-not (Test-Path $PayloadJs)) {
+$CoreJs = Join-Path $RepoRoot 'engine\core.js'
+$ThemesJson = Join-Path $RepoRoot 'themes\themes.json'
+$NeedsBuild = -not (Test-Path $PayloadJs)
+if (-not $NeedsBuild) {
+    $PayloadTime = (Get-Item $PayloadJs).LastWriteTimeUtc
+    if ((Test-Path $CoreJs) -and (Get-Item $CoreJs).LastWriteTimeUtc -gt $PayloadTime) { $NeedsBuild = $true }
+    if ((Test-Path $ThemesJson) -and (Get-Item $ThemesJson).LastWriteTimeUtc -gt $PayloadTime) { $NeedsBuild = $true }
+}
+if ($NeedsBuild) {
     $PyCmd = Get-Command python -ErrorAction SilentlyContinue
     if (-not $PyCmd) {
         $PyCmd = Get-Command python3 -ErrorAction SilentlyContinue
     }
     if (-not $PyCmd) {
-        Write-Error "dist/theme_payload.js is missing and Python was not found to build it."
-    }
-    Write-Host "[install-win] Building dist/theme_payload.js..."
-    & $PyCmd.Source $BuildPy
-    if ($LASTEXITCODE -ne 0) {
-        Write-Error "build_payload.py failed with exit code $LASTEXITCODE."
+        if (-not (Test-Path $PayloadJs)) {
+            Write-Error "dist/theme_payload.js is missing and Python was not found to build it."
+        }
+        Write-Warning "Python not found; reusing existing dist/theme_payload.js."
+    } else {
+        Write-Host "[install-win] Building dist/theme_payload.js..."
+        & $PyCmd.Source $BuildPy
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "build_payload.py failed with exit code $LASTEXITCODE."
+        }
     }
 }
 
@@ -89,7 +101,7 @@ Set WshShell = CreateObject("WScript.Shell")
 WshShell.CurrentDirectory = "$($RepoRoot.Replace('"', '""'))"
 WshShell.Run """$EscapedNode"" ""$EscapedDaemon""", 0, False
 "@
-Set-Content -Path $VbsPath -Value $VbsContent -Encoding ASCII
+Set-Content -Path $VbsPath -Value $VbsContent -Encoding Unicode
 
 if (-not $NoStartup) {
     $StartupDir = [Environment]::GetFolderPath('Startup')
@@ -121,7 +133,7 @@ if (-not $NoStartup) {
             env = @{
                 NODE_USE_ENV_PROXY = '0'
             }
-            restart_policy = 'always'
+            restart_policy = 'on_failure'
             display_name = '自定义主题引擎'
             description = '后台 CDP 主题注入器与 Wallpaper Engine 本地媒体服务。'
             has_web_ui = $true
@@ -192,7 +204,7 @@ Set WshShell = CreateObject("WScript.Shell")
 WshShell.CurrentDirectory = "$($env:USERPROFILE.Replace('"', '""'))"
 WshShell.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""$($LaunchCodexPs1.Replace('"', '""'))""", 0, False
 "@
-            Set-Content -Path $LaunchCodexVbs -Value $LaunchVbsContent -Encoding ASCII
+            Set-Content -Path $LaunchCodexVbs -Value $LaunchVbsContent -Encoding Unicode
 
             $DesktopDir = [Environment]::GetFolderPath('Desktop')
             $CodexShortcuts = @(
@@ -211,8 +223,13 @@ WshShell.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hid
                 } catch {}
             }
         }
-    } elseif (Test-Path $CodexStartupLnk) {
-        Remove-Item $CodexStartupLnk -Force -ErrorAction SilentlyContinue
+    } else {
+        if (Test-Path $CodexStartupLnk) {
+            Remove-Item $CodexStartupLnk -Force -ErrorAction SilentlyContinue
+        }
+        try {
+            Unregister-ScheduledTask -TaskName 'AntigravityCodexCustomTheme' -Confirm:$false -ErrorAction SilentlyContinue
+        } catch {}
     }
 }
 

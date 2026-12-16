@@ -8,7 +8,11 @@ silent-start.vbs
 launch-codex.vbs
 .install-targets.json
 .agy_slot_state.json
+.agy_runtime_state.json
 .codex_media_cache/
+backup_shortcuts/
+vendor/webview2/
+*.log
 
 # OS / Python / Node junk
 __pycache__/

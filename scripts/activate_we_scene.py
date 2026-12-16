@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import re
 import sys
 import time
 from pathlib import Path
+
+SAFE_SLOT_RE = re.compile(r"^AGY_BG(?:_[AB])?$")
 
 kernel32 = ctypes.windll.kernel32
 user32 = ctypes.windll.user32
@@ -89,6 +92,8 @@ user32.SetLayeredWindowAttributes.argtypes = [
 user32.SetLayeredWindowAttributes.restype = ctypes.c_bool
 user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_size_t]
 user32.PostMessageW.restype = ctypes.c_bool
+user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
 
 
 def attach_default_desktop() -> None:
@@ -117,16 +122,47 @@ def spawn_on_default_desktop(cmd_line: str, cwd: str) -> int:
     return 0
 
 
+def resolve_we_dir(ws_dir: Path) -> Path:
+    direct = ws_dir.parent.parent.parent / "common" / "wallpaper_engine"
+    if (direct / "wallpaper64.exe").is_file() or (direct / "wallpaper32.exe").is_file():
+        return direct
+    candidates: list[Path] = [direct]
+    try:
+        vdf = ws_dir.parent.parent.parent / "libraryfolders.vdf"
+        if vdf.is_file():
+            text = vdf.read_text(encoding="utf-8", errors="ignore")
+            for m in re.finditer(r'"path"\s+"([^"]+)"', text):
+                lib = Path(m.group(1).replace("\\\\", "\\"))
+                candidates.append(lib / "steamapps" / "common" / "wallpaper_engine")
+    except Exception:
+        pass
+    for drive in ("C:", "D:", "E:", "F:"):
+        candidates.append(Path(drive) / "Program Files (x86)" / "Steam" / "steamapps" / "common" / "wallpaper_engine")
+        candidates.append(Path(drive) / "SteamLibrary" / "steamapps" / "common" / "wallpaper_engine")
+    for c in candidates:
+        if (c / "wallpaper64.exe").is_file() or (c / "wallpaper32.exe").is_file():
+            return c
+    return direct
+
+
 def ensure_unpaused_when_maximized(we_dir: Path) -> None:
+    # Opt-in only: do not silently mutate Wallpaper Engine's global user config.json by default.
+    if os.environ.get("AGY_WE_PATCH_CONFIG") != "1":
+        return
     cfg_path = we_dir / "config.json"
     if not cfg_path.is_file():
         return
     try:
+        bak_path = we_dir / "config.json.agy.bak"
+        if not bak_path.is_file():
+            bak_path.write_bytes(cfg_path.read_bytes())
         text = cfg_path.read_text(encoding="utf-8")
         updated = re.sub(r'"playbackmaximized"\s*:\s*"pause"', '"playbackmaximized" : "run"', text)
         updated = re.sub(r'"playbackfullscreen"\s*:\s*"stop"', '"playbackfullscreen" : "run"', updated)
         if updated != text:
-            cfg_path.write_text(updated, encoding="utf-8")
+            tmp_cfg = cfg_path.with_suffix(".json.agy.tmp")
+            tmp_cfg.write_text(updated, encoding="utf-8")
+            os.replace(tmp_cfg, cfg_path)
     except Exception:
         pass
 
@@ -151,6 +187,11 @@ def close_agy_bg_window(slot: str = "") -> None:
         w = user32.FindWindowExW(0, w, "WPEOverlappedWallpaper", slot if slot else None)
         if not w:
             break
+        if not slot:
+            buf = ctypes.create_unicode_buffer(128)
+            user32.GetWindowTextW(w, buf, 128)
+            if not buf.value.startswith("AGY_BG"):
+                continue
         user32.PostMessageW(w, 0x0010, 0, 0)  # WM_CLOSE
 
 
@@ -186,15 +227,16 @@ def get_we_pids() -> set[int]:
     pids: set[int] = set()
     try:
         import subprocess
-        out = subprocess.check_output(
-            ["tasklist", "/FI", "IMAGENAME eq wallpaper64.exe", "/FO", "CSV", "/NH"],
-            text=True,
-            creationflags=0x08000000,
-        )
-        for line in out.splitlines():
-            parts = [p.strip().strip('"') for p in line.split(",")]
-            if len(parts) >= 2 and parts[1].isdigit():
-                pids.add(int(parts[1]))
+        for img_name in ("wallpaper64.exe", "wallpaper32.exe"):
+            out = subprocess.check_output(
+                ["tasklist", "/FI", f"IMAGENAME eq {img_name}", "/FO", "CSV", "/NH"],
+                text=True,
+                creationflags=0x08000000,
+            )
+            for line in out.splitlines():
+                parts = [p.strip().strip('"') for p in line.split(",")]
+                if len(parts) >= 2 and parts[1].isdigit():
+                    pids.add(int(parts[1]))
     except Exception:
         pass
     try:
@@ -356,11 +398,29 @@ def apply_properties_to_project_json(item_dir: Path, props_json: str) -> bool:
         new_text = json.dumps(pj, ensure_ascii=False, indent="\t")
         old_text = pj_path.read_text(encoding="utf-8-sig")
         if new_text != old_text:
-            pj_path.write_text(new_text, encoding="utf-8")
+            tmp_pj = item_dir / ".agy_project.json.tmp"
+            tmp_pj.write_text(new_text, encoding="utf-8")
+            os.replace(tmp_pj, pj_path)
             return True
     except Exception:
         pass
     return False
+
+
+def restore_project_json_if_backed_up(ws_dir: Path, item_id: str) -> None:
+    if not item_id or not re.match(r"^[a-zA-Z0-9_-]+$", item_id):
+        return
+    try:
+        item_dir = ws_dir / item_id
+        orig_path = item_dir / ".agy_orig_project.json"
+        pj_path = item_dir / "project.json"
+        if orig_path.is_file():
+            tmp_pj = item_dir / ".agy_project.json.tmp"
+            tmp_pj.write_bytes(orig_path.read_bytes())
+            os.replace(tmp_pj, pj_path)
+            orig_path.unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 def main() -> None:
@@ -385,12 +445,36 @@ def main() -> None:
 
     attach_default_desktop()
 
+    slot_state_file = Path(__file__).resolve().parent.parent / ".agy_slot_state.json"
+
     if action == "close":
+        if props_json and not SAFE_SLOT_RE.match(props_json):
+            print(json.dumps({"ok": False, "error": f"Invalid slot: {props_json}"}))
+            return
         close_agy_bg_window(props_json)
+        try:
+            if slot_state_file.is_file():
+                st_map = json.loads(slot_state_file.read_text(encoding="utf-8"))
+                if isinstance(st_map, dict):
+                    if props_json:
+                        removed_id = st_map.pop(props_json, None)
+                        if removed_id and removed_id not in st_map.values():
+                            restore_project_json_if_backed_up(ws_dir, str(removed_id))
+                    else:
+                        for old_id in set(st_map.values()):
+                            restore_project_json_if_backed_up(ws_dir, str(old_id))
+                        st_map.clear()
+                    slot_state_file.write_text(json.dumps(st_map), encoding="utf-8")
+        except Exception:
+            pass
         print(json.dumps({"ok": True, "closed": True, "slot": props_json or "all"}))
         return
 
-    we_dir = ws_dir.parent.parent.parent / "common" / "wallpaper_engine"
+    if not SAFE_SLOT_RE.match(slot):
+        print(json.dumps({"ok": False, "error": f"Invalid slot: {slot}"}))
+        return
+
+    we_dir = resolve_we_dir(ws_dir)
     exe = we_dir / "wallpaper64.exe"
     if not exe.is_file():
         exe = we_dir / "wallpaper32.exe"
@@ -408,14 +492,15 @@ def main() -> None:
 
     pj_changed = apply_properties_to_project_json(item_dir, props_json)
 
+    we_cold_started = False
     if not is_we_running():
+        we_cold_started = True
         spawn_on_default_desktop(f'"{exe}"', str(we_dir))
-        for _ in range(15):
-            time.sleep(0.2)
+        for _ in range(40):
+            time.sleep(0.08)
             if is_we_running():
                 break
 
-    slot_state_file = Path(sys.executable).parent / ".agy_slot_state.json" if False else (Path.home() / ".gemini" / "config" / "skills" / "antigravity-custom-theme" / ".agy_slot_state.json")
     slot_state: dict[str, str] = {}
     try:
         if slot_state_file.is_file():
@@ -459,7 +544,8 @@ def main() -> None:
     spawn_on_default_desktop(cmd, str(we_dir))
 
     hwnd = 0
-    for _ in range(80):
+    max_polls = 120 if we_cold_started else 80
+    for _ in range(max_polls):
         hwnd = find_agy_bg_window(slot)
         if hwnd:
             break
@@ -474,6 +560,7 @@ def main() -> None:
     time.sleep(0.45)
     cloak_agy_bg_window(hwnd)
     try:
+        slot_state_file.parent.mkdir(parents=True, exist_ok=True)
         slot_state[slot] = action
         slot_state_file.write_text(json.dumps(slot_state), encoding="utf-8")
     except Exception:

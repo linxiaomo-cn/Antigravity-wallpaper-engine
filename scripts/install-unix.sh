@@ -29,7 +29,9 @@ find_node() {
 }
 
 ensure_payload() {
-    if [ -f "$PAYLOAD_JS" ]; then
+    local core_js="$REPO_ROOT/engine/core.js"
+    local themes_json="$REPO_ROOT/themes/themes.json"
+    if [ -f "$PAYLOAD_JS" ] && [ "$PAYLOAD_JS" -nt "$core_js" ] && [ "$PAYLOAD_JS" -nt "$themes_json" ]; then
         return 0
     fi
     local py_bin=""
@@ -81,7 +83,10 @@ install_macos() {
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <true/>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
     <key>StandardOutPath</key>
     <string>$LOG_FILE</string>
     <key>StandardErrorPath</key>
@@ -103,7 +108,7 @@ EOF
 
 install_linux() {
     local node_bin="$1"
-    if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
         local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
         local unit_path="$unit_dir/$SYSTEMD_UNIT"
         mkdir -p "$unit_dir"
@@ -116,8 +121,8 @@ After=graphical-session.target
 [Service]
 Type=simple
 WorkingDirectory=$REPO_ROOT
-ExecStart=$node_bin $DAEMON_JS
-Restart=always
+ExecStart="$node_bin" "$DAEMON_JS"
+Restart=on-failure
 RestartSec=3
 
 [Install]

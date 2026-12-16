@@ -12,7 +12,7 @@ const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execFileSync, execSync } = require('child_process');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const PID_FILE = path.join(ROOT_DIR, 'daemon.pid');
@@ -44,19 +44,55 @@ function resolvePortFile() {
     return candidates.find((p) => fs.existsSync(p)) || candidates[0];
 }
 
+function closeAgyBgWindowsIfWin32() {
+    if (process.platform !== 'win32') return;
+    const scriptPy = path.join(ROOT_DIR, 'scripts', 'activate_we_scene.py');
+    if (!fs.existsSync(scriptPy)) return;
+    for (const pyCmd of ['python', 'python3']) {
+        try {
+            execFileSync(pyCmd, [scriptPy, ROOT_DIR, 'close'], { timeout: 2500, windowsHide: true, stdio: 'ignore' });
+            return;
+        } catch (_) {}
+    }
+}
+
+function isThemeDaemonPid(pid) {
+    if (process.platform === 'win32') {
+        try {
+            const out = execFileSync(
+                'powershell.exe',
+                ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', `(Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}" -EA 0).CommandLine`],
+                { encoding: 'utf8', timeout: 2500, windowsHide: true }
+            );
+            return out.includes('theme_daemon.js');
+        } catch (_) {
+            return false;
+        }
+    }
+    try {
+        const out = execFileSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8', timeout: 1500 });
+        return out.includes('theme_daemon.js');
+    } catch (_) {
+        return false;
+    }
+}
+
 function stopDaemon() {
+    closeAgyBgWindowsIfWin32();
     if (!fs.existsSync(PID_FILE)) {
         console.log('[uninstall] No active daemon.pid found.');
         return;
     }
     const pid = parseInt(fs.readFileSync(PID_FILE, 'utf8').trim(), 10);
-    if (pid) {
+    if (pid && isThemeDaemonPid(pid)) {
         try {
             process.kill(pid, 'SIGTERM');
             console.log(`[uninstall] Stopped daemon PID ${pid}.`);
         } catch (_) {
             console.log(`[uninstall] Daemon PID ${pid} already exited.`);
         }
+    } else if (pid) {
+        console.log(`[uninstall] Skipping PID ${pid} (not theme_daemon.js).`);
     }
     try {
         fs.unlinkSync(PID_FILE);
@@ -95,6 +131,22 @@ function removeAutoStart() {
                 console.log(`[uninstall] Removed helper script: ${vbs}`);
             }
         }
+        try {
+            const psCleanCodex = `
+$ErrorActionPreference = 'SilentlyContinue'
+$wsh = New-Object -ComObject WScript.Shell
+$desktop = [Environment]::GetFolderPath('Desktop')
+foreach ($lnk in @("$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Codex.lnk", (Join-Path $desktop 'Codex.lnk'))) {
+    if (Test-Path $lnk) {
+        $sc = $wsh.CreateShortcut($lnk)
+        if ($sc.Arguments -match 'launch-codex\\.vbs') {
+            Remove-Item $lnk -Force
+        }
+    }
+}
+`;
+            execFileSync('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psCleanCodex], { timeout: 3000, windowsHide: true });
+        } catch (_) {}
         return;
     }
 
@@ -132,7 +184,7 @@ function removeAutoStart() {
 
 function fetchJson(url) {
     return new Promise((resolve, reject) => {
-        http.get(url, { timeout: 2000 }, (res) => {
+        const req = http.get(url, { timeout: 2000 }, (res) => {
             let body = '';
             res.on('data', (c) => {
                 body += c;
@@ -144,7 +196,9 @@ function fetchJson(url) {
                     reject(err);
                 }
             });
-        }).on('error', reject);
+        });
+        req.on('timeout', () => req.destroy(new Error('HTTP timeout')));
+        req.on('error', reject);
     });
 }
 
@@ -192,24 +246,43 @@ function cleanupPage(wsUrl) {
 
 async function clearOpenPages() {
     const portFile = resolvePortFile();
-    if (!fs.existsSync(portFile)) {
-        console.log('[uninstall] Antigravity is not running (no DevToolsActivePort).');
+    const ports = [];
+    if (fs.existsSync(portFile)) {
+        const port = parseInt(fs.readFileSync(portFile, 'utf8').trim().split(/\r?\n/)[0], 10);
+        if (Number.isFinite(port) && port > 0) ports.push(port);
+    }
+    if (process.platform === 'win32') {
+        try {
+            const out = execFileSync(
+                'powershell.exe',
+                ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', "Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -EA 0 | Where-Object { (Get-Process -Id $_.OwningProcess -EA 0).ProcessName -match '^ChatGPT|chatgpt-desktop' } | Select-Object -First 1 -ExpandProperty LocalPort"],
+                { encoding: 'utf8', timeout: 2500, windowsHide: true }
+            ).trim();
+            const cp = parseInt(out, 10);
+            if (Number.isFinite(cp) && cp > 0 && !ports.includes(cp)) ports.push(cp);
+        } catch (_) {}
+    }
+    if (!ports.length) {
+        console.log('[uninstall] Antigravity/Codex is not running.');
         return;
     }
-    const port = parseInt(fs.readFileSync(portFile, 'utf8').trim().split(/\r?\n/)[0], 10);
-    if (!Number.isFinite(port) || port <= 0) return;
 
-    try {
-        const targets = await fetchJson(`http://127.0.0.1:${port}/json`);
-        const pages = (Array.isArray(targets) ? targets : []).filter(
-            (t) => t && t.type === 'page' && t.webSocketDebuggerUrl && String(t.url || '').includes('127.0.0.1')
-        );
-        for (const p of pages) {
-            await cleanupPage(p.webSocketDebuggerUrl);
-            console.log(`[uninstall] Cleared theme from page ${p.id}.`);
+    for (const port of ports) {
+        try {
+            const targets = await fetchJson(`http://127.0.0.1:${port}/json`);
+            const pages = (Array.isArray(targets) ? targets : []).filter((t) => {
+                if (!t || t.type !== 'page' || !t.webSocketDebuggerUrl) return false;
+                const url = String(t.url || '');
+                if (url.startsWith('devtools://') || url.startsWith('chrome-extension://')) return false;
+                return url.includes('127.0.0.1') || url.includes('workbench') || url.includes('launchpad') || url.startsWith('app://');
+            });
+            for (const p of pages) {
+                await cleanupPage(p.webSocketDebuggerUrl);
+                console.log(`[uninstall] Cleared theme from page ${p.id}.`);
+            }
+        } catch (err) {
+            console.log(`[uninstall] CDP cleanup skipped on port ${port} (${err.message}).`);
         }
-    } catch (err) {
-        console.log(`[uninstall] CDP cleanup skipped (${err.message}).`);
     }
 }
 
